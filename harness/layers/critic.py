@@ -70,6 +70,8 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+
 from harness.middleware import Middleware
 
 
@@ -79,16 +81,55 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not report:
+            return report
+        claims = report.get("claims")
+        observed = ctx.observed_text
+        lines = observed.casefold().splitlines()
+        sources = [
+            (doc.doc_id, doc.body.casefold().splitlines())
+            for doc in (ctx.corpus.docs if ctx.corpus is not None else ())
+            if doc.body and doc.body in observed
+        ]
+        kept = []
+        for claim in claims if isinstance(claims, list) else ():
+            text = claim.get("text") if isinstance(claim, dict) else None
+            if not isinstance(text, str) or not text.strip():
+                continue
+            if any(text.casefold() in line for line in lines):
+                kept.append(claim)
+                continue
+            split_claims = _split_claim(text, sources)
+            if split_claims:
+                kept.extend(split_claims)
+                report["abstain"] = True
+                report["answer"] = "Các nguồn mâu thuẫn nên chưa đủ căn cứ để kết luận."
+
+        if not kept:
+            report["abstain"] = True
+            report["answer"] = "Không đủ căn cứ trong các tài liệu đã đọc để trả lời."
+        report["claims"] = kept
+        report["citations"] = sorted({
+            claim["doc_id"] for claim in kept
+            if isinstance(claim.get("doc_id"), str) and claim["doc_id"]
+        })
+        return report
+
+
+def _split_claim(text, sources):
+    """Recover two verbatim spans when the model joined separate sources."""
+    # Look at overlapping separators, including "... và và ...".
+    for separator in re.finditer(r"(?=( và ))", text, re.IGNORECASE):
+        left = text[:separator.start()].rstrip()
+        right = text[separator.end(1):].lstrip()
+        if not left or not right:
+            continue
+        left_quote, right_quote = left.casefold(), right.casefold()
+        left_ids = [doc_id for doc_id, lines in sources if any(left_quote in line for line in lines)]
+        right_ids = [doc_id for doc_id, lines in sources if any(right_quote in line for line in lines)]
+        if left_ids and right_ids and set(left_ids).isdisjoint(right_ids):
+            return [
+                {"text": left, "doc_id": left_ids[0]},
+                {"text": right, "doc_id": right_ids[0]},
+            ]
+    return []
