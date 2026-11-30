@@ -71,8 +71,21 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 from __future__ import annotations
 
 import re
+from decimal import Decimal
 
 from harness.middleware import Middleware
+
+
+_LIMIT = re.compile(
+    r"(?P<activity>(?:\w+\s+){5})(?P<bound>tối đa|không quá|tối thiểu|ít nhất)\s+"
+    r"(?P<value>\d+(?:[.,]\d+)?)\s*"
+    r"(?P<unit>%|\w+(?:\s+(?:làm việc|theo lịch))?(?:\s+mỗi\s+\w+)?)"
+)
+_GENERAL_STAFF_SCOPE = re.compile(
+    r"\báp dụng cho (?:toàn bộ |tất cả |mọi )(?:nhân viên|người lao động)"
+    r"(?: ở mọi phòng ban)?\s*(?:[,.;]|$)"
+)
+_LIMIT_QUALIFIER = re.compile(r"\s+(?:nếu|khi|cho|đối với|tại|ở|trong)\s+[^.,;]+")
 
 
 class Critic(Middleware):
@@ -95,6 +108,7 @@ class Critic(Middleware):
         #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
         # Ghi chú về hành vi của stub gốc
         # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        # Phần triển khai chỉ abstain khi hai giới hạn thật sự xung đột.
 
         if not report:
             return report
@@ -107,6 +121,7 @@ class Critic(Middleware):
             for doc in (ctx.corpus.docs if ctx.corpus is not None else ())
             if doc.body and doc.body in observed
         ]
+        lines_by_doc = dict(sources)
         kept = []
         for claim in claims if isinstance(claims, list) else ():
             text = claim.get("text") if isinstance(claim, dict) else None
@@ -117,10 +132,11 @@ class Critic(Middleware):
                 continue
             split_claims = _split_claim(text, sources)
             if split_claims:
-                # Giữ hai trích dẫn gốc và báo rằng chưa thể chọn kết luận.
+                # Hai ý từ hai nguồn có thể bổ sung nhau. Giữ cả hai trích dẫn.
                 kept.extend(split_claims)
-                report["abstain"] = True
-                report["answer"] = "Các nguồn mâu thuẫn nên chưa đủ căn cứ để kết luận."
+                if _conflicting_limits(split_claims, lines_by_doc):
+                    report["abstain"] = True
+                    report["answer"] = "Các nguồn mâu thuẫn nên chưa đủ căn cứ để kết luận."
 
         if not kept:
             report["abstain"] = True
@@ -144,10 +160,48 @@ def _split_claim(text, sources):
         left_quote, right_quote = left.casefold(), right.casefold()
         left_ids = [doc_id for doc_id, lines in sources if any(left_quote in line for line in lines)]
         right_ids = [doc_id for doc_id, lines in sources if any(right_quote in line for line in lines)]
-        # Hai vế phải có các tập nguồn riêng biệt để báo mâu thuẫn.
+        # Hai tập nguồn riêng biệt xác nhận việc tách và gắn lại nguồn.
         if left_ids and right_ids and set(left_ids).isdisjoint(right_ids):
             return [
                 {"text": left, "doc_id": left_ids[0]},
                 {"text": right, "doc_id": right_ids[0]},
             ]
     return []
+
+
+def _quoted_limits(claim, lines):
+    # Đọc chủ thể từ dòng gốc vì vế được trích có thể bắt đầu giữa câu.
+    quote = claim["text"].casefold()
+    for line in lines:
+        start = line.find(quote)
+        if start < 0:
+            continue
+        for limit in _LIMIT.finditer(line):
+            if limit.start("bound") < start or limit.end() > start + len(quote):
+                continue
+            prefix = re.split(r"[,.;:]", line[:limit.start()])[-1]
+            subject = prefix.strip().removesuffix(" chỉ").strip()
+            bound = "max" if limit["bound"] in ("tối đa", "không quá") else "min"
+            qualifier = _LIMIT_QUALIFIER.match(line, limit.end())
+            key = (
+                " ".join(limit["activity"].split()),
+                bound,
+                " ".join(limit["unit"].split()),
+                " ".join(qualifier.group().split()) if qualifier else "",
+            )
+            value = Decimal(limit["value"].replace(",", "."))
+            broad = bool(_GENERAL_STAFF_SCOPE.search(line[:limit.start()]))
+            yield key, value, subject, broad
+
+
+def _conflicting_limits(claims, lines_by_doc):
+    left, right = claims
+    left_limits = _quoted_limits(left, lines_by_doc[left["doc_id"]])
+    right_limits = tuple(_quoted_limits(right, lines_by_doc[right["doc_id"]]))
+    for key, value, subject, broad in left_limits:
+        for other_key, other_value, other_subject, other_broad in right_limits:
+            # So cùng hoạt động, loại giới hạn, đơn vị và phạm vi có thể đối chiếu.
+            same_scope = subject == other_subject or broad or other_broad
+            if same_scope and key == other_key and value != other_value:
+                return True
+    return False
