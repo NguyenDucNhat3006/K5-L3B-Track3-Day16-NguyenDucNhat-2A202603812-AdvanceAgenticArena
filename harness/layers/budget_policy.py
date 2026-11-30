@@ -65,7 +65,7 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 from __future__ import annotations
 
 from arena.model import FINALIZE_SENTINEL
-from arena.tools import ToolResult
+from arena.tools import ToolResult  # noqa: F401  (dùng trong phần TODO)
 
 from harness.middleware import Middleware
 
@@ -87,15 +87,38 @@ class BudgetPolicy(Middleware):
         self.reserve = max(0, int(reserve))
 
     def _spent(self, ctx) -> bool:
+        # TODO (§3): 2 dòng — "ngân sách đã cạn đến phần dự trữ chưa?"
+        #  limit = ctx.max_tool_calls; None nghĩa là brief không đặt ngân
+        #  sách -> chưa bao giờ cạn. Ngược lại:
+        #  ctx.tools.calls >= limit - self.reserve
+
+        # Chạm ngưỡng khi số lượt còn lại vừa đủ cho phần dự trữ.
         limit = ctx.max_tool_calls
         return limit is not None and ctx.tools.calls >= limit - self.reserve
 
     def before_model(self, ctx, messages):
+        # TODO (§3): khoảng 4-6 dòng.
+        #  1. Nếu chưa cạn (`not self._spent(ctx)`) -> trả messages nguyên vẹn.
+        #  2. Ngược lại: trả về messages + [{"role": "user", "content": NUDGE}]
+        # Ghi chú về hành vi của stub gốc
+        # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+
         if not self._spent(ctx):
             return messages
+        # Nhắc chốt ở lượt hiện tại mà vẫn giữ nguyên danh sách message đầu vào.
         return messages + [{"role": "user", "content": NUDGE}]
 
     def wrap_tool_call(self, ctx, call, name, args):
+        # TODO (§3): khoảng 4-6 dòng.
+        #  1. Nếu chưa cạn -> `return call(name, args)` như bình thường.
+        #  2. Nếu đã cạn -> ĐỪNG gọi `call(...)`, trả về
+        #     ToolResult(ok=False, content="", error="<lý do>").
+        #     Không calling through chính là cách một lớp middleware
+        #     "chặn" một hành động — xem harness/middleware.py.
+        # Ghi chú về hành vi của stub gốc
+        # <- mặc định KHÔNG LÀM GÌ
+
+        # Chặn lời gọi ở lớp ngoài trước khi nó đến lớp retry.
         if self._spent(ctx):
             return ToolResult(ok=False, content="", error="Hết ngân sách công cụ")
         return call(name, args)
