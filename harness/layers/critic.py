@@ -83,9 +83,15 @@ _LIMIT = re.compile(
 )
 _GENERAL_STAFF_SCOPE = re.compile(
     r"\báp dụng cho (?:toàn bộ |tất cả |mọi )(?:nhân viên|người lao động)"
-    r"(?: ở mọi phòng ban)?\s*(?:[,.;]|$)"
+    r"(?: ở mọi phòng ban)?"
 )
-_LIMIT_QUALIFIER = re.compile(r"\s+(?:nếu|khi|cho|đối với|tại|ở|trong)\s+[^.,;]+")
+_SOURCE_ATTRIBUTION = re.compile(
+    r"theo (?:hướng dẫn|sổ tay|quy định|quy chế|chính sách|văn bản|tài liệu|thông báo|báo cáo|quy trình)\b"
+)
+_SCOPE_CUE = r"nếu|khi|cho|đối với|tại|ở|trong|ngoài|trước|sau|vào|từ"
+_SCOPE_IN_ATTRIBUTION = re.compile(rf"\b(?:{_SCOPE_CUE}|riêng)\b")
+_LIMIT_QUALIFIER = re.compile(rf"(?:\s*,\s*|\s+)((?:{_SCOPE_CUE})\s+[^.,;!?]+)")
+_SENTENCE_BREAK = re.compile(r"(?<!\d)\.|\.(?!\d)|[;!?]")
 
 
 class Critic(Middleware):
@@ -179,19 +185,38 @@ def _quoted_limits(claim, lines):
         for limit in _LIMIT.finditer(line):
             if limit.start("bound") < start or limit.end() > start + len(quote):
                 continue
-            prefix = re.split(r"[,.;:]", line[:limit.start()])[-1]
-            subject = prefix.strip().removesuffix(" chỉ").strip()
+            subject, broad, conditions = _limit_scope(line, limit)
             bound = "max" if limit["bound"] in ("tối đa", "không quá") else "min"
-            qualifier = _LIMIT_QUALIFIER.match(line, limit.end())
             key = (
                 " ".join(limit["activity"].split()),
                 bound,
                 " ".join(limit["unit"].split()),
-                " ".join(qualifier.group().split()) if qualifier else "",
+                conditions,
             )
             value = Decimal(limit["value"].replace(",", "."))
-            broad = bool(_GENERAL_STAFF_SCOPE.search(line[:limit.start()]))
             yield key, value, subject, broad
+
+
+def _limit_scope(line, limit):
+    # Giữ các mệnh đề đứng trước chủ thể trong cùng câu làm điều kiện áp dụng.
+    prefix = _SENTENCE_BREAK.split(line[:limit.start()])[-1]
+    *intro, subject = (" ".join(part.split()) for part in re.split(r"[,:]", prefix))
+    conditions = set()
+    broad = False
+    for clause in intro:
+        if not clause:
+            continue
+        if _GENERAL_STAFF_SCOPE.fullmatch(clause):
+            broad = True
+        elif not _SOURCE_ATTRIBUTION.match(clause) or _SCOPE_IN_ATTRIBUTION.search(clause):
+            conditions.add(clause)
+
+    # So cùng một điều kiện dù nó đứng trước hay sau giới hạn.
+    qualifier = _LIMIT_QUALIFIER.match(line, limit.end())
+    while qualifier:
+        conditions.add(" ".join(qualifier[1].split()))
+        qualifier = _LIMIT_QUALIFIER.match(line, qualifier.end())
+    return subject.removesuffix(" chỉ"), broad, frozenset(conditions)
 
 
 def _conflicting_limits(claims, lines_by_doc):
@@ -200,8 +225,8 @@ def _conflicting_limits(claims, lines_by_doc):
     right_limits = tuple(_quoted_limits(right, lines_by_doc[right["doc_id"]]))
     for key, value, subject, broad in left_limits:
         for other_key, other_value, other_subject, other_broad in right_limits:
-            # So cùng hoạt động, loại giới hạn, đơn vị và phạm vi có thể đối chiếu.
-            same_scope = subject == other_subject or broad or other_broad
-            if same_scope and key == other_key and value != other_value:
+            # Phạm vi chung có thể bao phủ chủ thể hẹp hơn. Điều kiện vẫn phải trùng.
+            subjects_overlap = subject == other_subject or broad or other_broad
+            if subjects_overlap and key == other_key and value != other_value:
                 return True
     return False
