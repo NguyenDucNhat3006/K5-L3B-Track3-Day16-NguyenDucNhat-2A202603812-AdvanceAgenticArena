@@ -64,6 +64,8 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+
 from arena.model import FINALIZE_SENTINEL
 from arena.tools import ToolResult  # noqa: F401  (dùng trong phần TODO)
 
@@ -76,6 +78,31 @@ NUDGE = (
     "Ngân sách công cụ đã hết. Hãy trả lời ngay bằng bằng chứng đang có, "
     f"không gọi thêm công cụ nào nữa. {FINALIZE_SENTINEL}"
 )
+
+SEARCH_GUIDANCE = (
+    "Đối chiếu tiêu đề và snippet với đúng dữ kiện được hỏi. "
+    "Nếu có kết quả sát chủ đề, hãy fetch_doc nguồn phù hợp nhất. "
+    "Nếu các kết quả lệch chủ đề, hãy search bằng truy vấn mới ngắn hơn: "
+    "tập trung vào chủ đề chính, loại văn bản hoặc đơn vị giữ dữ liệu; "
+    "thử từ đồng nghĩa và bỏ chi tiết chỉ dùng làm bối cảnh."
+)
+FETCH_GUIDANCE = (
+    "Nếu tài liệu vừa đọc đủ để trả lời, hãy viết FINAL kèm trích dẫn. "
+    "Nếu còn thiếu dữ kiện, hãy tìm riêng dữ kiện đó bằng cụm từ khác "
+    "hoặc đọc một kết quả phù hợp chưa đọc. Tránh lặp lại truy vấn cũ."
+)
+LAST_LOOKUP_GUIDANCE = (
+    "Chỉ còn một lượt tra cứu trước khi nộp. Ưu tiên fetch_doc nguồn "
+    "chưa đọc có khả năng bổ sung dữ kiện còn thiếu."
+)
+VERDICT_GUIDANCE = (
+    "Với câu hỏi yêu cầu chọn kết luận, hãy đặt đúng một phương án trong "
+    "trường verdict của FINAL, giữ nguyên chữ trong câu hỏi. Chọn theo bằng "
+    "chứng đã đọc và trích dẫn dữ kiện hỗ trợ. Xét phương án chưa đủ dữ liệu "
+    "nếu bằng chứng cho thấy chưa thể quyết định. Nếu chưa tìm được dữ kiện "
+    "cần thiết thì báo thiếu căn cứ."
+)
+_CHOICE_PAIR = re.compile(r"\(a\).+\(b\)", re.IGNORECASE | re.DOTALL)
 
 
 class BudgetPolicy(Middleware):
@@ -103,10 +130,25 @@ class BudgetPolicy(Middleware):
         # Ghi chú về hành vi của stub gốc
         # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
 
-        if not self._spent(ctx):
+        spent = self._spent(ctx)
+        last_lookup = ctx.state.get("last_retrieval_tool")
+        limit = ctx.max_tool_calls
+        remaining = None if limit is None else limit - self.reserve - ctx.tools.calls
+        if spent:
+            guidance = NUDGE
+        elif last_lookup == "search":
+            guidance = LAST_LOOKUP_GUIDANCE if remaining == 1 else SEARCH_GUIDANCE
+        elif last_lookup == "fetch_doc":
+            guidance = FETCH_GUIDANCE
+            if remaining == 1:
+                guidance += " " + LAST_LOOKUP_GUIDANCE
+        else:
             return messages
+
+        if "verdict" in ctx.question.casefold() or _CHOICE_PAIR.search(ctx.question):
+            guidance += " " + VERDICT_GUIDANCE
         # Nhắc chốt ở lượt hiện tại mà vẫn giữ nguyên danh sách message đầu vào.
-        return messages + [{"role": "user", "content": NUDGE}]
+        return messages + [{"role": "user", "content": guidance}]
 
     def wrap_tool_call(self, ctx, call, name, args):
         # TODO (§3): khoảng 4-6 dòng.
@@ -121,4 +163,7 @@ class BudgetPolicy(Middleware):
         # Chặn lời gọi ở lớp ngoài trước khi nó đến lớp retry.
         if self._spent(ctx):
             return ToolResult(ok=False, content="", error="Hết ngân sách công cụ")
-        return call(name, args)
+        result = call(name, args)
+        # Dùng tên công cụ để chọn lời nhắc phù hợp với quan sát vừa nhận.
+        ctx.state["last_retrieval_tool"] = name
+        return result
